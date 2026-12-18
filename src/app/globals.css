@@ -1,0 +1,83 @@
+@import "tailwindcss";
+@import "@fontsource-variable/schibsted-grotesk/index.css";
+
+/*
+ * Rebrand here. --brand is the product default; inside /app it is overridden by the
+ * active workspace's colour (WorkspaceSettings.brandColor).
+ */
+:root {
+  --brand: #1f5f4a;
+  --on-brand: #ffffff;
+}
+
+@theme inline {
+  --font-sans: "Schibsted Grotesk Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  --color-brand: var(--brand);
+  --color-on-brand: var(--on-brand);
+  --color-ground: #eff2f1;
+  --color-surface: #ffffff;
+  --color-ink: #15211c;
+  --color-muted: #55635c;
+  --color-line: #d3dbd7;
+  --color-line-strong: #7b8982;
+  --color-good: #17633f;
+  --color-good-soft: #dcefe4;
+  --color-warn: #7d4a00;
+  --color-warn-soft: #fbebcf;
+  --color-bad: #a3231b;
+  --color-bad-soft: #fae1de;
+  --color-info: #1f4f86;
+  --color-info-soft: #dfeaf7;
+}
+
+@layer base {
+  body {
+    @apply bg-ground text-ink font-sans text-[15px] leading-normal antialiased;
+  }
+  h1,
+  h2,
+  h3 {
+    @apply font-semibold tracking-tight text-balance;
+  }
+  button:not(:disabled),
+  summary,
+  label:has(input[type="checkbox"], input[type="radio"]) {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-info);
+    outline-offset: 2px;
+  }
+  .rail :focus-visible {
+    outline-color: var(--on-brand);
+  }
+  dialog::backdrop {
+    background: rgb(21 33 28 / 0.45);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@layer components {
+  .drawer[open] {
+    animation: drawer-in 180ms ease-out;
+  }
+  .wall {
+    transition: background-color 260ms ease;
+  }
+}
+
+@keyframes drawer-in {
+  from {
+    transform: translateX(24px);
+    opacity: 0;
+  }
+}

@@ -1,0 +1,350 @@
+openapi: 3.1.0
+info:
+  title: web-saas-base API
+  version: 1.0.0
+  description: |
+    The API for servers, mobile backends, and payment services.
+
+    - `/api/v1/*` uses an API key. The key decides the workspace; there is no workspace parameter.
+    - `/api/webhooks/billing/*` uses an HMAC signature over the raw body.
+    - Errors always look like `{ "error": { code, message, details, requestId } }`.
+    - Every response carries `x-request-id`. Send your own (8 to 64 letters, digits, `-`, `_`) to trace a call into the audit log.
+servers:
+  - url: http://localhost:3000
+tags:
+  - name: Health
+  - name: Identity
+  - name: Records
+  - name: Audit
+  - name: Payment webhooks
+paths:
+  /api/health/live:
+    get:
+      tags: [Health]
+      operationId: healthLive
+      summary: The process is running
+      security: []
+      responses:
+        "200":
+          description: Alive
+          content:
+            application/json:
+              schema: { type: object, required: [status], properties: { status: { const: ok } } }
+  /api/health/ready:
+    get:
+      tags: [Health]
+      operationId: healthReady
+      summary: The database answers
+      security: []
+      responses:
+        "200": { description: "Ready", content: { application/json: { schema: { $ref: "#/components/schemas/Readiness" } } } }
+        "503": { description: "The store is down", content: { application/json: { schema: { $ref: "#/components/schemas/Readiness" } } } }
+  /api/v1/me:
+    get:
+      tags: [Identity]
+      operationId: getMe
+      summary: The workspace and scopes behind this key
+      responses:
+        "200": { description: "Identity", content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/v1/records:
+    get:
+      tags: [Records]
+      operationId: listRecords
+      summary: List records (scope records:read)
+      parameters:
+        - { $ref: "#/components/parameters/Page" }
+        - { $ref: "#/components/parameters/PageSize" }
+        - { name: search, in: query, description: "Matches code, title, and summary", schema: { type: string, maxLength: 120 } }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/RecordStatus" } }
+        - { name: tag, in: query, schema: { type: string, maxLength: 32 } }
+        - { name: archived, in: query, schema: { type: string, enum: [exclude, only, include], default: exclude } }
+      responses:
+        "200":
+          description: One page, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Record" } }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [Records]
+      operationId: createRecord
+      summary: Create a record (scope records:write)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: |
+            Makes retries safe. The same key and payload returns the stored response with
+            `Idempotency-Replayed: true`; the same key with another payload returns 409.
+            Remembered for 24 hours. Failed requests are not remembered.
+          schema: { type: string, minLength: 8, maxLength: 128 }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/CreateRecord" } } }
+      responses:
+        "201":
+          description: Created, or replayed
+          headers:
+            Idempotency-Replayed: { description: "Present and `true` on a replay", schema: { type: string, const: "true" } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Record" } } }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "402": { $ref: "#/components/responses/QuotaExceeded" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/v1/records/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Records]
+      operationId: getRecord
+      summary: Get one record (scope records:read)
+      responses:
+        "200": { description: "The record", content: { application/json: { schema: { $ref: "#/components/schemas/Record" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    patch:
+      tags: [Records]
+      operationId: updateRecord
+      summary: Change a record (scope records:write)
+      description: Setting `status` to `ARCHIVED` also needs `records:delete`. Archived records cannot be changed.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/UpdateRecord" } } }
+      responses:
+        "200": { description: "The updated record", content: { application/json: { schema: { $ref: "#/components/schemas/Record" } } } }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      tags: [Records]
+      operationId: archiveRecord
+      summary: Archive a record (scope records:delete)
+      description: Soft delete. Restoring is done in the app.
+      responses:
+        "200": { description: "The archived record", content: { application/json: { schema: { $ref: "#/components/schemas/Record" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/v1/audit-logs:
+    get:
+      tags: [Audit]
+      operationId: listAuditLogs
+      summary: Read the audit log (scope audit:read)
+      description: Only entries inside the plan's retention period are returned.
+      parameters:
+        - { $ref: "#/components/parameters/Page" }
+        - { $ref: "#/components/parameters/PageSize" }
+        - { name: action, in: query, schema: { type: string }, example: record.created }
+        - { name: targetType, in: query, schema: { type: string } }
+        - { name: actorUserId, in: query, schema: { type: string } }
+        - { name: from, in: query, description: "ISO 8601 date or date-time", schema: { type: string } }
+        - { name: to, in: query, description: "ISO 8601 date (inclusive) or date-time", schema: { type: string } }
+      responses:
+        "200":
+          description: One page, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/AuditLog" } }
+                  pagination: { $ref: "#/components/schemas/Pagination" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /api/webhooks/billing/{provider}:
+    post:
+      tags: [Payment webhooks]
+      operationId: receiveBillingEvent
+      summary: Receive a signed payment event
+      description: |
+        Sign `${timestamp}.${rawBody}` with HMAC-SHA256 and the provider's secret. Timestamps more
+        than 300 seconds away are refused. `eventId` in the body must equal `X-Webhook-Event-Id`.
+
+        A 200 means the event was recorded, not that it changed the plan: read `status`.
+      security: []
+      parameters:
+        - { name: provider, in: path, required: true, schema: { type: string }, example: mpesa-daraja-kit }
+        - { name: X-Webhook-Event-Id, in: header, required: true, schema: { type: string, maxLength: 120 } }
+        - { name: X-Webhook-Timestamp, in: header, required: true, description: "Unix seconds", schema: { type: string } }
+        - { name: X-Webhook-Signature, in: header, required: true, schema: { type: string }, example: "t=1700000000,v1=5257a869e7ecebeda32affa62cdca3fa51cad7e77a0e56ff536d0ce8e108d8bd" }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/BillingEvent" } } }
+      responses:
+        "200":
+          description: Recorded, or already recorded
+          headers:
+            Idempotency-Replayed: { description: "Present and `true` for a duplicate", schema: { type: string, const: "true" } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [received, eventId, status, reason]
+                properties:
+                  received: { const: true }
+                  eventId: { type: string }
+                  status: { type: string, enum: [PROCESSED, IGNORED, REJECTED] }
+                  reason: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { description: "No workspace matches data.organizationId", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+security:
+  - bearerAuth: []
+  - apiKeyHeader: []
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, description: "`Authorization: Bearer sk_live_...`" }
+    apiKeyHeader: { type: apiKey, in: header, name: X-API-Key }
+  parameters:
+    Page: { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+    PageSize: { name: pageSize, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+  responses:
+    ValidationFailed: { description: "The request is malformed", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    Unauthenticated: { description: "The key or signature is missing or not valid", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    QuotaExceeded: { description: "The plan's limit is used up", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    Forbidden: { description: "Missing scope, or a feature outside the plan", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    NotFound: { description: "Not in this workspace", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    Conflict: { description: "Duplicate code, invalid transition, or reused key", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    RateLimited:
+      description: Too many requests
+      headers: { Retry-After: { description: "Seconds to wait", schema: { type: integer } } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, details, requestId]
+          properties:
+            code: { type: string, examples: [NOT_FOUND, INSUFFICIENT_SCOPE, QUOTA_EXCEEDED, IDEMPOTENCY_CONFLICT] }
+            message: { type: string }
+            details: {}
+            requestId: { type: string }
+    Readiness:
+      type: object
+      required: [status, checks]
+      properties:
+        status: { type: string, enum: [ready, unavailable] }
+        checks: { type: object, properties: { store: { type: string, enum: [up, down] } } }
+    Pagination:
+      type: object
+      required: [page, pageSize, total, totalPages]
+      properties:
+        page: { type: integer }
+        pageSize: { type: integer }
+        total: { type: integer }
+        totalPages: { type: integer }
+    Me:
+      type: object
+      required: [organization, apiKey]
+      properties:
+        organization:
+          type: object
+          required: [id, name, slug]
+          properties: { id: { type: string }, name: { type: string }, slug: { type: string } }
+        apiKey:
+          type: object
+          required: [id, name, scopes]
+          properties:
+            id: { type: string }
+            name: { type: string }
+            scopes: { type: array, items: { type: string, enum: ["records:read", "records:write", "records:delete", "billing:read", "audit:read", "members:read"] } }
+    RecordStatus: { type: string, enum: [DRAFT, ACTIVE, ARCHIVED] }
+    Record:
+      type: object
+      required: [id, code, title, status, summary, amountKes, tags, metadata, archivedAt, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        code: { type: string, description: "Unique in the workspace. Stored in upper case." }
+        title: { type: string }
+        status: { $ref: "#/components/schemas/RecordStatus" }
+        summary: { type: [string, "null"] }
+        amountKes: { type: [integer, "null"], description: "Whole Kenyan shillings" }
+        tags: { type: array, items: { type: string } }
+        metadata: { type: object, additionalProperties: true }
+        archivedAt: { type: [string, "null"], format: date-time }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    CreateRecord:
+      type: object
+      additionalProperties: false
+      required: [code, title]
+      properties:
+        code: { type: string, minLength: 1, maxLength: 40, pattern: "^[A-Za-z0-9][A-Za-z0-9._/-]*$" }
+        title: { type: string, minLength: 1, maxLength: 160 }
+        status: { type: string, enum: [DRAFT, ACTIVE], default: DRAFT }
+        summary: { type: [string, "null"], maxLength: 2000 }
+        amountKes: { type: [integer, "null"], minimum: 0, maximum: 2147483647 }
+        tags: { type: array, maxItems: 20, items: { type: string, minLength: 1, maxLength: 32 } }
+        metadata: { type: object, additionalProperties: true, description: "Up to 8 KB of JSON" }
+    UpdateRecord:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        code: { type: string, minLength: 1, maxLength: 40 }
+        title: { type: string, minLength: 1, maxLength: 160 }
+        status: { $ref: "#/components/schemas/RecordStatus" }
+        summary: { type: [string, "null"], maxLength: 2000 }
+        amountKes: { type: [integer, "null"], minimum: 0, maximum: 2147483647 }
+        tags: { type: array, maxItems: 20, items: { type: string } }
+        metadata: { type: object, additionalProperties: true }
+    AuditLog:
+      type: object
+      required: [id, action, actor, targetType, targetId, before, after, requestId, createdAt]
+      properties:
+        id: { type: string }
+        action: { type: string }
+        actor:
+          type: object
+          required: [userId, apiKeyId, label]
+          properties: { userId: { type: [string, "null"] }, apiKeyId: { type: [string, "null"] }, label: { type: string } }
+        targetType: { type: string }
+        targetId: { type: [string, "null"] }
+        before: { type: [object, "null"] }
+        after: { type: [object, "null"] }
+        requestId: { type: [string, "null"] }
+        createdAt: { type: string, format: date-time }
+    BillingEvent:
+      type: object
+      required: [eventId, type, occurredAt, data]
+      properties:
+        eventId: { type: string, maxLength: 120 }
+        type: { type: string, examples: [payment.succeeded, payment.failed, subscription.cancelled] }
+        occurredAt: { type: string, format: date-time }
+        data:
+          type: object
+          required: [organizationId, amountMinor, currency]
+          properties:
+            organizationId: { type: string }
+            amountMinor: { type: integer, minimum: 0, maximum: 2147483647, description: "KES cents. KES 2,500 is 250000." }
+            currency: { type: string, pattern: "^[A-Z]{3}$" }
+            planTier: { type: string, enum: [FREE, STARTER, PRO, ENTERPRISE] }
+            reference: { type: string, maxLength: 120, description: "For example the M-Pesa receipt number" }

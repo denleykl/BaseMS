@@ -1,0 +1,416 @@
+// web-saas-base data model. Domain-free: rename `StarterRecord` when remodeling
+// (see docs/REMODELING_GUIDE.md). Every tenant-scoped table carries organizationId
+// and leads its indexes with it.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma/client"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum MemberRole {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
+}
+
+enum PlanTier {
+  FREE
+  STARTER
+  PRO
+  ENTERPRISE
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+}
+
+enum BillingEventStatus {
+  PENDING
+  PROCESSED
+  IGNORED
+  REJECTED
+}
+
+enum RecordStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+enum OutboxChannel {
+  EMAIL
+  SMS
+  WEBHOOK
+  INTERNAL
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  DELIVERED
+  DEAD_LETTER
+}
+
+// ---------------------------------------------------------------------------
+// Authentication (field names follow Better Auth's core schema)
+// ---------------------------------------------------------------------------
+
+model User {
+  id            String   @id
+  name          String
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  image         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  sessions      Session[]
+  accounts      Account[]
+  memberships   OrganizationMember[]
+  invitations   Invitation[]
+  notifications Notification[]
+}
+
+model Session {
+  id                   String   @id
+  userId               String
+  token                String   @unique
+  expiresAt            DateTime
+  ipAddress            String?
+  userAgent            String?
+  activeOrganizationId String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@index([activeOrganizationId])
+}
+
+/// Password hashes live here (providerId = "credential"), never on User.
+model Account {
+  id                    String    @id
+  accountId             String
+  providerId            String
+  userId                String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+  @@index([expiresAt])
+}
+
+// ---------------------------------------------------------------------------
+// Tenancy
+// ---------------------------------------------------------------------------
+
+model Organization {
+  id         String    @id
+  name       String
+  slug       String    @unique
+  logo       String?
+  metadata   String?
+  archivedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  members          OrganizationMember[]
+  invitations      Invitation[]
+  settings         WorkspaceSettings?
+  subscription     Subscription?
+  billingEvents    BillingEvent[]
+  records          StarterRecord[]
+  notifications    Notification[]
+  apiKeys          ApiKey[]
+  webhookEndpoints WebhookEndpoint[]
+  outboxEvents     OutboxEvent[]
+  auditLogs        AuditLog[]
+}
+
+model OrganizationMember {
+  id             String     @id
+  organizationId String
+  userId         String
+  role           MemberRole
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([userId])
+  @@index([organizationId, role])
+}
+
+/// Only SHA-256(token) is stored. `activeKey` is `${organizationId}:${email}` while
+/// PENDING and NULL otherwise, so the database itself rejects a duplicate live invite.
+model Invitation {
+  id             String           @id
+  organizationId String
+  email          String
+  role           MemberRole
+  status         InvitationStatus @default(PENDING)
+  tokenHash      String           @unique
+  activeKey      String?          @unique
+  invitedById    String?
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  revokedAt      DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy    User?        @relation(fields: [invitedById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, status, createdAt])
+  @@index([organizationId, email])
+}
+
+model WorkspaceSettings {
+  id             String   @id
+  organizationId String   @unique
+  displayName    String
+  brandColor     String   @default("#1F5F4A")
+  timezone       String   @default("Africa/Nairobi")
+  currency       String   @default("KES")
+  taxIdLabel     String?
+  featureFlags   Json     @default("{}")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+// ---------------------------------------------------------------------------
+// Billing
+// ---------------------------------------------------------------------------
+
+model Subscription {
+  id                 String             @id
+  organizationId     String             @unique
+  planTier           PlanTier           @default(FREE)
+  status             SubscriptionStatus @default(ACTIVE)
+  currentPeriodStart DateTime
+  currentPeriodEnd   DateTime?
+  externalProvider   String?
+  externalRef        String?
+  lastEventAt        DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([externalProvider, externalRef])
+}
+
+/// Ledger of inbound payment events. amountMinor is integer minor units (KES cents).
+model BillingEvent {
+  id             String             @id
+  organizationId String
+  dedupeKey      String             @unique
+  payloadHash    String
+  provider       String
+  eventType      String
+  amountMinor    Int
+  currency       String
+  status         BillingEventStatus
+  statusReason   String?
+  rawPayload     Json
+  processedAt    DateTime?
+  createdAt      DateTime           @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@index([organizationId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// The sample domain entity
+// ---------------------------------------------------------------------------
+
+model StarterRecord {
+  id             String       @id
+  organizationId String
+  code           String
+  title          String
+  status         RecordStatus @default(DRAFT)
+  summary        String?
+  /// Whole Kenyan shillings. Integer only.
+  amountKes      Int?
+  tags           String[]     @default([])
+  metadata       Json         @default("{}")
+  createdById    String?
+  updatedById    String?
+  archivedAt     DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, code])
+  @@index([organizationId, status, createdAt])
+  @@index([organizationId, archivedAt, createdAt])
+  @@index([tags], type: Gin)
+}
+
+model Notification {
+  id             String    @id
+  organizationId String
+  userId         String
+  category       String
+  title          String
+  body           String
+  linkPath       String?
+  readAt         DateTime?
+  createdAt      DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, userId, createdAt])
+  @@index([organizationId, userId, readAt])
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------------------
+// Integrations
+// ---------------------------------------------------------------------------
+
+model ApiKey {
+  id             String    @id
+  organizationId String
+  name           String
+  keyPrefix      String
+  keyHash        String    @unique
+  scopes         String[]
+  createdById    String?
+  expiresAt      DateTime?
+  lastUsedAt     DateTime?
+  revokedAt      DateTime?
+  createdAt      DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@index([keyPrefix])
+}
+
+model WebhookEndpoint {
+  id                     String   @id
+  organizationId         String
+  url                    String
+  description            String?
+  subscribedEvents       String[]
+  /// AES-256-GCM sealed. Never returned by the API after creation.
+  signingSecretEncrypted String
+  active                 Boolean  @default(true)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, active])
+}
+
+/// Transactional outbox. leaseToken/lockedUntil let a crashed worker's rows be reclaimed.
+model OutboxEvent {
+  id             String        @id
+  eventId        String        @unique
+  organizationId String?
+  channel        OutboxChannel
+  eventType      String
+  target         String
+  payloadJson    Json
+  status         OutboxStatus  @default(PENDING)
+  attempts       Int           @default(0)
+  maxAttempts    Int           @default(6)
+  nextAttemptAt  DateTime      @default(now())
+  leaseToken     String?
+  lockedUntil    DateTime?
+  lastError      String?
+  deliveredAt    DateTime?
+  createdAt      DateTime      @default(now())
+
+  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([status, lockedUntil])
+  @@index([organizationId, createdAt])
+}
+
+model IdempotencyRecord {
+  id           String   @id
+  scopeKey     String   @unique
+  requestHash  String
+  statusCode   Int
+  responseJson Json
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
+// ---------------------------------------------------------------------------
+// Audit: append-only, enforced by a trigger in migration 0002
+// ---------------------------------------------------------------------------
+
+/// actorUserId / actorApiKeyId are deliberately plain ids, not foreign keys: deleting a
+/// user or key must never rewrite history.
+model AuditLog {
+  id             String   @id
+  organizationId String
+  actorUserId    String?
+  actorApiKeyId  String?
+  action         String
+  targetType     String
+  targetId       String?
+  beforeJson     Json?
+  afterJson      Json?
+  requestId      String?
+  ipAddress      String?
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@index([organizationId, createdAt])
+  @@index([organizationId, action, createdAt])
+  @@index([organizationId, targetType, targetId])
+}

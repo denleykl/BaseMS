@@ -1,0 +1,54 @@
+# The production stack on your machine: PostgreSQL, migrations, the app, and the worker.
+#   docker compose up --build      then open http://localhost:3000
+# Every secret below is public. Never reuse this file for a real deployment.
+x-app-env: &app-env
+  NODE_ENV: production
+  APP_URL: http://localhost:3000
+  DATA_DRIVER: postgres
+  DATABASE_URL: postgresql://postgres:postgres@db:5432/web_saas_base
+  AUTH_MODE: better-auth
+  AUTH_SECRET: ${AUTH_SECRET:-compose-only-secret-change-me-0123456789}
+  BILLING_WEBHOOK_SECRETS: ${BILLING_WEBHOOK_SECRETS:-mpesa-daraja-kit:compose-only-billing-secret-0123456789}
+  # No email provider here, so nobody could click a verification link.
+  REQUIRE_EMAIL_VERIFICATION: "false"
+  SEED_DEMO_DATA: "true"
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: web_saas_base
+    volumes: ["db-data:/var/lib/postgresql/data"]
+    ports: ["127.0.0.1:5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d web_saas_base"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: { context: ., target: tools }
+    environment: *app-env
+    command: ["sh", "-c", "npm run db:deploy && npm run db:seed"]
+    depends_on:
+      db: { condition: service_healthy }
+
+  app:
+    build: { context: ., target: runner }
+    environment: *app-env
+    ports: ["3000:3000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  worker:
+    build: { context: ., target: tools }
+    environment: *app-env
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+volumes:
+  db-data:
